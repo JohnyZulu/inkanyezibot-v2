@@ -33,7 +33,8 @@ parser.add_argument('--container', default=None)
 args, REST = parser.parse_known_args()
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DB = 'wa2a_' + secrets.token_hex(5)
-FILES = ['001_commerce_core', '002_commerce_tests', '003_seed_test_store', '005_whatsapp_agent', '006_whatsapp_tests']
+FILES = ['001_commerce_core', '002_commerce_tests', '003_seed_test_store', '005_whatsapp_agent',
+         '007_whatsapp_bsuid_outbox', '006_whatsapp_tests']
 
 
 def command(db, name='wa2a'):

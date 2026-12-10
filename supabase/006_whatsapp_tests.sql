@@ -2,7 +2,8 @@
 -- Inkanyezi Commerce — Milestone 2 step 2a tests (run inside the database)
 -- File: supabase/006_whatsapp_tests.sql
 --
--- 1) Paste this file into SQL Editor → Run   (creates the test functions)
+-- Needs 005 AND 007 installed (step 2b changed the inbound function to Meta user ids).
+-- 1) Paste this file into SQL Editor → Run   (creates / updates the test functions)
 -- 2) Then run:   select * from commerce.run_whatsapp_tests();
 --    Every row must say passed = true.
 --
@@ -15,7 +16,8 @@
 create or replace function commerce.wa_t_msg(p_from text, p_msgid text, p_body text default 'hi',
                                              p_reply text default null, p_at timestamptz default null)
 returns jsonb language sql as $$
-  select public.commerce_wa_record_inbound('999000111', p_from, p_msgid, coalesce(p_at, clock_timestamp()),
+  -- Meta sends a business-scoped user id (BSUID) for every sender; the phone may be omitted.
+  select public.commerce_wa_record_inbound('999000111', 'ZA.' || p_from, p_from, p_msgid, coalesce(p_at, clock_timestamp()),
            case when p_reply is null then 'text' else 'button' end, p_body, p_reply, null, 'Test Person');
 $$;
 
@@ -470,6 +472,97 @@ begin
             and (select count(*) from commerce.wa_checkout_intents where conversation_id = v_conv) = 1,
       'd', r::text || ' | claim: ' || t::text || ' | A: ' || (A->'confirm')::text);
     perform public.commerce_wa_complete_turn(tid, tok, '[]', 'no_reply');
+
+    -- ── W34–W43 step 2b: Meta business-scoped user ids (BSUID) + send retries ──
+    r := public.commerce_wa_record_inbound('999000111', 'ZA.900001', null, 'wamid.bsuid1', clock_timestamp(), 'text', 'hi');
+    v_conv := (r->>'conversation_id')::uuid;
+    perform commerce.wa_queue_out(v_conv, null, 'owner_reply', 'suite:w34', '{"type":"text","text":"hello"}');
+    r2 := public.commerce_wa_claim_outbound(25, 30);
+    v_results := v_results || jsonb_build_object('t','W34 sender with no phone (username user) → identity by BSUID; send via recipient',
+      'ok', (r->>'ok')::bool
+            and (select wa_id is null and user_id = 'ZA.900001' from commerce.wa_identities i
+                   join commerce.wa_conversations c on c.identity_id = i.id where c.id = v_conv)
+            and exists (select 1 from jsonb_array_elements(r2) x where x->>'recipient' = 'ZA.900001' and x->'to' = 'null'::jsonb),
+      'd', r2::text);
+    update commerce.wa_outbox set status = 'cancelled' where dedup_key = 'suite:w34';
+
+    r := public.commerce_wa_record_inbound('999000111', 'ZA.900001', '27829000001', 'wamid.bsuid2', clock_timestamp(), 'text', 'hi');
+    r2 := public.commerce_wa_record_inbound('999000111', null, '27829000002', 'wamid.legacy1', clock_timestamp(), 'text', 'old');
+    r3 := public.commerce_wa_record_inbound('999000111', 'ZA.900002', '27829000002', 'wamid.legacy2', clock_timestamp(), 'text', 'new');
+    v_results := v_results || jsonb_build_object('t','W35 phone filled in when Meta includes it; phone-only identity adopts its BSUID',
+      'ok', (r->>'conversation_id') = v_conv::text
+            and (select wa_id from commerce.wa_identities where user_id = 'ZA.900001') = '27829000001'
+            and r2->>'conversation_id' = r3->>'conversation_id'
+            and (select user_id from commerce.wa_identities where wa_id = '27829000002') = 'ZA.900002',
+      'd', r3::text);
+
+    -- rekey: same identity row, same owner_ref, same conversation and orders
+    B := commerce.wa_t_checkout('27820000010', 'W-B', 1, 'w37@example.com', 'w37');
+    v_txt := (select owner_ref::text from commerce.wa_identities where user_id = 'ZA.27820000010');
+    r := public.commerce_wa_rekey_identity('999000111', 'ZA.27820000010', 'ZA.27820000099', null);
+    r2 := public.commerce_wa_record_inbound('999000111', 'ZA.27820000099', null, 'wamid.w37b', clock_timestamp(), 'text', 'me again');
+    r3 := public.commerce_wa_rekey_identity('999000111', 'ZA.27820000010', 'ZA.27820000099', null);
+    v_results := v_results || jsonb_build_object('t','W37 user_changed_user_id → same identity, owner_ref, conversation and orders; replay harmless',
+      'ok', (r->>'applied')::bool and r2->>'conversation_id' = B->>'conv'
+            and (select owner_ref::text from commerce.wa_identities where user_id = 'ZA.27820000099') = v_txt
+            and (select count(*) from commerce.wa_order_owners where owner_ref::text = v_txt) = 1
+            and r3->>'code' = 'already_applied',
+      'd', r::text || ' | ' || r3::text);
+    r := public.commerce_wa_rekey_identity('999000111', 'ZA.27820000099', 'ZA.27820000098', '27820000098');
+    v_results := v_results || jsonb_build_object('t','W38 user_changed_number → new BSUID + new phone on the same identity',
+      'ok', (r->>'applied')::bool
+            and (select wa_id || '|' || owner_ref::text from commerce.wa_identities where user_id = 'ZA.27820000098') = '27820000098|' || v_txt,
+      'd', r::text);
+    perform public.commerce_wa_record_inbound('999000111', 'ZA.27820000077', null, 'wamid.w39a', clock_timestamp(), 'text', 'x');
+    r := public.commerce_wa_rekey_identity('999000111', 'ZA.27820000098', 'ZA.27820000077', null);
+    v_results := v_results || jsonb_build_object('t','W39 rekey onto an id that already has its own identity → no merge, owner task',
+      'ok', r->>'code' = 'conflict' and (select count(*) from commerce.wa_identities where user_id in ('ZA.27820000098','ZA.27820000077')) = 2
+            and exists (select 1 from commerce.handoff_tasks where kind = 'wa_identity_conflict'),
+      'd', r::text);
+    v_n := 0;
+    begin update commerce.wa_identities set user_id = 'ZA.1' where user_id = 'ZA.27820000098';
+    exception when raise_exception then v_n := v_n + 1; end;
+    begin update commerce.wa_identities set wa_id = '27820000055' where user_id = 'ZA.27820000098';
+    exception when raise_exception then v_n := v_n + 1; end;
+    v_results := v_results || jsonb_build_object('t','W40 ids can be filled but never changed outside the rekey function',
+      'ok', v_n = 2, 'd', v_n || ' of 2 refused');
+
+    r  := public.commerce_wa_record_inbound('999000111', 'ZA.900003', null, 'wamid.react', clock_timestamp(), 'reaction', '👍');
+    t  := public.commerce_wa_claim_turn((r->>'conversation_id')::uuid, 60, 50);
+    r2 := public.commerce_wa_record_inbound('999000111', null, null, 'wamid.nobody', clock_timestamp(), 'text', 'x');
+    r3 := public.commerce_wa_record_inbound('999000111', 'not-a-bsuid', '27820000000', 'wamid.badid', clock_timestamp(), 'text', 'x');
+    v_results := v_results || jsonb_build_object('t','W41 reaction stored but never answered; senders without a valid id refused',
+      'ok', (r->>'needs_turn')::bool = false and not (t->>'claimed')::bool
+            and (select answer_outcome from commerce.wa_inbound where wa_message_id = 'wamid.react') = 'ignored'
+            and r2->>'code' = 'invalid_sender' and r3->>'code' = 'invalid_sender',
+      'd', t::text);
+
+    -- not_sent (rate limit) → re-queued with back-off, order kept; 5th attempt → failed + owner task
+    m := commerce.wa_t_msg('27820000011', 'wamid.w42', 'hi');
+    v_conv := (m->>'conversation_id')::uuid;
+    v_id := commerce.wa_queue_out(v_conv, null, 'owner_reply', 'suite:w42a', '{"type":"text","text":"one"}');
+    perform commerce.wa_queue_out(v_conv, null, 'owner_reply', 'suite:w42b', '{"type":"text","text":"two"}');
+    update commerce.wa_outbox set status = 'cancelled' where status = 'queued' and conversation_id <> v_conv;
+    r := public.commerce_wa_claim_outbound(25, 30);
+    r2 := public.commerce_wa_outbound_result(v_id, (r->0->>'claim_token')::uuid, 'not_sent', null, '130429 rate limit');
+    r3 := public.commerce_wa_claim_outbound(25, 30);                  -- backing off: neither message may go
+    v_ok := (r2->>'status') = 'queued' and jsonb_array_length(r3) = 0
+            and (select not_before > clock_timestamp() from commerce.wa_outbox where id = v_id);
+    for v_n in 2..5 loop
+      update commerce.wa_outbox set not_before = clock_timestamp() - interval '1 second' where id = v_id;
+      r := public.commerce_wa_claim_outbound(25, 30);
+      v_ok := v_ok and (r->0->>'id')::bigint = v_id;
+      r2 := public.commerce_wa_outbound_result(v_id, (r->0->>'claim_token')::uuid, 'not_sent', null, 'rate limit');
+    end loop;
+    v_results := v_results || jsonb_build_object('t','W42 rate-limited send re-queued with back-off, order kept; 5th try → failed + task',
+      'ok', v_ok and r2->>'status' = 'failed'
+            and exists (select 1 from commerce.handoff_tasks where active_key = 'wa_failed:' || v_conv),
+      'd', r2::text);
+    r := public.commerce_wa_claim_outbound(25, 30);
+    v_results := v_results || jsonb_build_object('t','W43 after a failed message, the next one in the conversation is sent',
+      'ok', exists (select 1 from jsonb_array_elements(r) x where x->>'purpose' = 'owner_reply'
+                      and (select dedup_key from commerce.wa_outbox where id = (x->>'id')::bigint) = 'suite:w42b'),
+      'd', r::text);
 
     -- ── W30 M1 owner checkout cannot mint an untracked link for a WhatsApp order ─
     r := public.commerce_start_payment_attempt((select order_id from commerce.wa_checkout_intents where id = v_int2), 'owner:test');

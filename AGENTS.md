@@ -24,6 +24,9 @@
 - **Plan:** `docs/milestone-2-plan.md` (v2 — owner decisions + Codex Task 06 findings resolved).
 - **Step 2a (branch `milestone-2-step-2a`, awaiting Codex review):** `supabase/005_whatsapp_agent.sql` (identities with immutable `owner_ref`, conversations, inbound/turn leases, carts, quotes, checkout intents, order owners, outbox, model budget, retention job) + `supabase/006_whatsapp_tests.sql` + `tests/whatsapp-postgres-2a.py`. Replaces one M1 function (`commerce_start_payment_attempt`, adds `managed_by_whatsapp` guard only).
 - **Verified locally on real PostgreSQL 16.15 (Claude):** in-DB suite **32/32**, race suite **8/8** (14 clean reruns), M1 built-in **25/25** and M1 regression **9/9** + planner **3/3** with 005 installed, reset → reinstall cycle, install over existing M1 data. 12-mutation sweep: every mutation caught. **Not yet run on Supabase.** No app (JS) code in 2a; provider calls and dispatch are 2b+.
+- **Step 2a DONE** (PR #5 + Task 07 fixes PR #6, `fa4ce1d`); installed on Supabase 27 Nov: 33/33 + 25/25.
+- **Step 2b (branch `milestone-2-step-2b`, awaiting Codex review):** WhatsApp webhook + worker routes, `lib/whatsapp/*`, `007` (Meta business-scoped user ids, send retries), `008` (worker schedule), echo bot. Verified locally: 2b JS 32/32 (13 end-to-end on real PG16), in-DB 42/42, races 9/9, M1 25/25 + 9/9 + 3/3 + JS 12/12, `next build`. Not yet deployed.
+- **Identity rule:** customers are keyed by Meta's business-scoped user id (`from_user_id`); the phone may be absent. Never key anything new on the phone number.
 - **Rule for 2b+:** WhatsApp work never runs inside the M1 commerce worker; every write in a turn passes `(turn_id, lease_token)`; checkout links, order status and paid confirmations are rendered by the database, never by the model.
 
 ### ✅ Done, committed & verified in production

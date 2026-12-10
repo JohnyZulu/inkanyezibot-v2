@@ -186,7 +186,7 @@ Not bound (owner-only, enforced by tests): mark packed/couriered/completed, `com
 | Step | PR | Exit |
 |---|---|---|
 | **2a** | `005` schema + functions + triggers, `006` in-DB tests, race tests | 33/33 + 9/9 + M1 25/25 on real PG16. Sanele runs the updated SQL on Supabase → 33/33. |
-| 2b | WhatsApp adapter: webhook (verify + `record_inbound` + 200), WhatsApp worker route + schedule, outbound sender + status callbacks, **echo bot** (server turn, no AI) | Sanele's phone ↔ test number round-trip; duplicates ignored |
+| **2b** | WhatsApp adapter: webhook (verify + `record_inbound` + 200), WhatsApp worker route + schedule, outbound sender + status callbacks, **echo bot** (no AI); `007` (Meta user ids, send retries), `008` (worker schedule) — see §17 | Sanele's phone ↔ test number round-trip; duplicates ignored |
 | 2c | Customer tools + agent loop (scripted fake model), grounding check, budget reservations, time budget | deterministic + scripted tests green |
 | 2d | Real Gemini + evals; Paystack initialize for intents; paid notification send | evals reviewed; real test payment from WhatsApp |
 | 2e | Owner page: conversations, reply as owner, take over / resume, uncertain-send decisions | handoff exit criterion |
@@ -197,3 +197,30 @@ Not bound (owner-only, enforced by tests): mark packed/couriered/completed, `com
 - Go-live (unchanged): Supabase Pro, Paystack live activation, Next.js advisory upgrade, lockfile, POPIA notice (90 days + 7-day backups), Gemini paid tier, Meta business verification + real number, delete stale `vercel/react-server-components-cve-*` branches.
 
 *Interactive message limits, Graph API version and pricing are re-verified against Meta's docs at 2b.*
+
+## 17. Step 2b — as built (WhatsApp adapter + echo bot)
+
+**Meta identifies customers by a business-scoped user id (BSUID), not by phone.** Meta's webhooks now always carry `from_user_id` (e.g. `ZA.13491208655302741918`); the phone (`from`) may be **omitted** for users who adopt a WhatsApp username. So `007_whatsapp_bsuid_outbox.sql` (an add-on — 005 is already live):
+- adds `wa_identities.user_id` (BSUID, unique per business number) as the main key; `wa_id` (phone) becomes optional and is filled in whenever Meta includes it. A phone-only identity adopts its BSUID the first time one arrives. `owner_ref` is unchanged and still immutable, so ownership of orders never moves.
+- `user_id` / `wa_id` can be filled but never **changed** except by `commerce_wa_rekey_identity`, which applies Meta's system messages (`user_changed_user_id`, `user_changed_number`). If the new id already has its own identity, nothing is merged — owner task `wa_identity_conflict`.
+- replaces `commerce_wa_record_inbound` (new signature: `p_user_id`, `p_wa_id`); reactions are stored but never answered.
+- outbox: `claim_outbound` returns `recipient` (BSUID) as well as `to` (phone). Sending uses the phone when known, else the BSUID. New outcome **`not_sent`** (Meta throttled; definitely not accepted) → re-queued with back-off 30 s × attempt (max 5), keeping order; **`failed`** opens owner task `wa_send_failed`.
+
+**App code** (logic in `lib/whatsapp/`, thin routes):
+| File | Does |
+|---|---|
+| `app/api/whatsapp/webhook/route.js` | GET handshake (verify token, constant time); POST: HMAC over the raw bytes → `handleWebhookPost` → 200 (DB error → 500 so Meta retries; storage is idempotent) → `after()` runs the worker for the conversations just stored |
+| `app/api/whatsapp/worker/route.js` | the WhatsApp worker (Bearer `CRON_SECRET` or owner) — never the M1 commerce worker |
+| `lib/whatsapp/parse.js` | Meta JSON → records; BSUID + optional phone; locations/contacts content not stored; system messages → rekeys |
+| `lib/whatsapp/render.js` | outbox payload → WhatsApp text; amounts/links/order states only from DB-rendered payloads; ZAR only |
+| `lib/whatsapp/graph.js` | one send → `sent` / `not_sent` / `failed` / `uncertain`; only from `WHATSAPP_PHONE_NUMBER_ID`; logs status + Meta error code only |
+| `lib/whatsapp/worker.js` | strictly alternates turns and sends; each unit (3 × 8 s worst case) starts only if it fits the 50 s budget, so one turn AND one send always fit |
+| `lib/whatsapp/echo.js` | 2b's stand-in brain: echoes text; media → "text only for now"; paused → no reply. 2c replaces it with the agent |
+
+**Schedule:** `008_whatsapp_schedule.sql` — pg_cron every minute calls `/api/whatsapp/worker` **only when there is WhatsApp work** (unanswered message, due reply, lapsed send claim). Reuses the Vault `commerce_cron_secret`; new Vault secret `whatsapp_worker_url`.
+
+**Deployment:** Vercel production builds from `master`, and preview deployments sit behind Vercel login (Meta can't reach them). So after 2b is merged into `milestone-2`, `milestone-2` is merged into `master`. All M2 code is dormant until the Meta webhook is saved.
+
+**Graph API version:** `v25.0` (what Meta's dashboard shows), overridable with env `WHATSAPP_GRAPH_VERSION`.
+
+**Tests (all green on PostgreSQL 16.15):** `tests/whatsapp-2b.test.mjs` 32/32 — unit (signature, handshake, parser, renderer, sender outcomes, echo, worker budget) + 13 end-to-end tests that run the real webhook handler and worker against real Postgres with a fake Graph server. In-DB suite 42/42 (+9 for 007); 2a race tests 9/9; M1 25/25, 9/9, 3/3, JS 12/12; `next build` passes; built server checked over HTTP (handshake 200/403, bad signature 401, DB down 500, worker without auth 401). 14 JS mutations + the 007 paths: every one caught.
